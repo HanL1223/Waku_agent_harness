@@ -30,7 +30,10 @@ def call_llm(messages: list, tools: list, on_text=None, on_reasoning=None) -> Ch
     on_text / on_reasoning are called with each text / reasoning chunk as it arrives.
     """
     stream = _client().chat.completions.create(
-        model=os.environ["OPENAI_MODEL"], messages=messages, tools=tools, stream=True
+        model=os.environ["OPENAI_MODEL"],
+        messages=messages,
+        stream=True,
+        **({"tools": tools} if tools else {}),  # some providers reject an empty tools list
     )
     content, reasoning, calls = [], [], {}
     for chunk in stream:

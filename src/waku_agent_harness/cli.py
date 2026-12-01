@@ -35,7 +35,7 @@ from prompt_toolkit import PromptSession
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
-from rich.prompt import Confirm
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
@@ -64,6 +64,7 @@ class RichUI(AgentUI):
 
     def __init__(self, auto_approve: bool) -> None:
         self.auto_approve = auto_approve
+        self.always_allowed = set()  # shell commands approved with "a" for the rest of this session
         self.streaming = None  # "reasoning" or "text" while a stream is being printed
 
     def _stream(self, kind: str, chunk: str, style: str) -> None:
@@ -98,15 +99,34 @@ class RichUI(AgentUI):
         # "└ " then the preview, indented under the tool call.
         console.print(Text("  └ ", style="dim") + Text(shown.replace("\n", "\n    "), style="dim"))
 
+    def status(self, text: str) -> None:
+        self.message_done()
+        console.print(Text(f"\n{text}", style="dim yellow"))
+
     def approve(self, request: str, title: str = "Run this command?") -> bool:
         if self.auto_approve:
             console.print(Text(f"  (auto-approved with --yes: {title})", style="yellow"))
             return True
-        console.print(Panel(colorize_diff(request), title=title, border_style="yellow", expand=False))
+        is_diff = request.startswith("--- ")
+        if not is_diff and request in self.always_allowed:
+            console.print(Text("  (allowed for this session)", style="dim yellow"))
+            return True
+        console.print(Panel(colorize_diff(request), title=Text(title), border_style="yellow", expand=False))
         try:
-            return Confirm.ask("Approve", default=False, console=console)
+            if is_diff:  # file changes are always reviewed one by one
+                return Confirm.ask("Approve", default=False, console=console)
+            answer = Prompt.ask(
+                "Approve? [bold]y[/]es / [bold]n[/]o / [bold]a[/]lways this session",
+                choices=["y", "n", "a"],
+                default="n",
+                show_choices=False,
+                console=console,
+            )
         except EOFError:  # stdin is not a terminal, so nobody can answer
             return False
+        if answer == "a":
+            self.always_allowed.add(request)
+        return answer in ("y", "a")
 
 
 class JsonUI(AgentUI):
@@ -124,7 +144,12 @@ class JsonUI(AgentUI):
         self.steps.append({"tool": name, "arguments": parsed})
 
     def tool_result(self, name: str, result: str) -> None:
-        self.steps[-1]["result"] = result
+        # Match the newest unfinished call of this tool: subagent steps ("task › bash")
+        # are recorded between a `task` call and its result.
+        for step in reversed(self.steps):
+            if step["tool"] == name and "result" not in step:
+                step["result"] = result
+                return
 
     def approve(self, request: str, title: str = "Run this command?") -> bool:
         # Can't prompt in JSON mode: only --yes allows actions that need approval.
@@ -231,17 +256,13 @@ def cmd_chat(args) -> int:
             console.print(Text("Conversation cleared.", style="dim"))
             continue
 
-        # Remember where this turn starts. If it fails halfway, drop its partial
-        # messages: a tool call without its result would make the next request fail.
-        checkpoint = len(messages)
+        # run_turn rolls `messages` back itself if the turn fails halfway.
         try:
             run_turn(messages, user_input, ui)
         except KeyboardInterrupt:
-            del messages[checkpoint:]
             ui.message_done()
             console.print(Text("\nStopped.", style="yellow"))
         except openai.OpenAIError as error:
-            del messages[checkpoint:]
             ui.message_done()
             errors.print(Text(f"API error: {error}", style="red"))
 

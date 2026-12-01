@@ -11,23 +11,37 @@ One "turn" looks like this:
 
 import json
 
+from waku_agent_harness.agent import compaction, subagent
+from waku_agent_harness.context.context import mark_seen, reminder
 from waku_agent_harness.llm import SYSTEM_PROMPT, call_llm
 from waku_agent_harness.skills.skills import READ_SKILL_TOOL, read_skill, skills_prompt
 from waku_agent_harness.tools.bash import BASH_TOOL, run_bash
 from waku_agent_harness.tools.read_file import READ_FILE_TOOL, read_file
 from waku_agent_harness.tools.str_replace import STR_REPLACE_TOOL, str_replace
+from waku_agent_harness.tools.todos import TODO_SCHEMA, write_todos
 from waku_agent_harness.tools.write_file import WRITE_FILE_TOOL, write_file
 
-TOOLS = [BASH_TOOL, READ_FILE_TOOL, WRITE_FILE_TOOL, STR_REPLACE_TOOL, READ_SKILL_TOOL]
+TOOLS = [
+    BASH_TOOL,
+    READ_FILE_TOOL,
+    WRITE_FILE_TOOL,
+    STR_REPLACE_TOOL,
+    READ_SKILL_TOOL,
+    TODO_SCHEMA,
+    subagent.TASK_TOOL,
+]
 
-# Each tool's string arguments (names from its JSON schema), in the order its function takes them.
+# Each tool's arguments (names from its JSON schema), in the order its function takes them.
 TOOL_ARGS = {
     "bash": ("command",),
     "read_file": ("path",),
     "write_file": ("path", "content"),
     "str_replace": ("path", "old_str", "new_str"),
     "read_skill": ("name",),
+    "write_todos": ("todos",),
+    "task": ("description",),
 }
+ARG_TYPES = {"todos": list}  # every other argument is a string
 
 
 class AgentUI:
@@ -52,6 +66,9 @@ class AgentUI:
     def tool_result(self, name: str, result: str) -> None:
         """A tool finished; `result` is exactly what the model will see."""
 
+    def status(self, text: str) -> None:
+        """A note about the harness itself (e.g. context compaction), not from the model."""
+
     def approve(self, request: str, title: str = "Run this command?") -> bool:
         """Asked before a risky action: a shell command that is not read-only (`request` is the
         command) or a file change (`request` is a unified diff, `title` names the file).
@@ -67,7 +84,7 @@ def new_conversation() -> list:
     return [{"role": "system", "content": system}]
 
 
-def run_tool(call, approve) -> str:
+def run_tool(call, ui: AgentUI) -> str:
     """Execute one tool call and return its result as a string.
 
     Mistakes by the model (bad JSON, unknown tool, wrong argument type) are returned
@@ -82,20 +99,26 @@ def run_tool(call, approve) -> str:
             raise ValueError("Expected an object of arguments")
         values = []
         for arg in TOOL_ARGS[name]:
-            if not isinstance(arguments.get(arg), str):
-                raise ValueError(f"Expected a string {arg}")
+            expected = ARG_TYPES.get(arg, str)
+            if not isinstance(arguments.get(arg), expected):
+                raise ValueError(f"Expected {arg} to be a {expected.__name__}")
             values.append(arguments[arg])
     except (ValueError, TypeError) as error:
         return f"Invalid tool request: {error}"
 
     if name == "bash":
-        return run_bash(*values, approve=approve)
-    if name == "write_file":
-        return write_file(*values, approve=approve)
-    if name == "str_replace":
-        return str_replace(*values, approve=approve)
+        return run_bash(*values, approve=ui.approve)
+    if name in ("write_file", "str_replace"):
+        tool = write_file if name == "write_file" else str_replace
+        result = tool(*values, approve=ui.approve)
+        mark_seen(values[0])  # the agent made this change, so don't report it back as external
+        return result
     if name == "read_skill":
         return read_skill(*values)
+    if name == "write_todos":
+        return write_todos(*values)
+    if name == "task":
+        return subagent.task(*values, ui)
     return read_file(*values)
 
 
@@ -105,20 +128,32 @@ def run_turn(messages: list, user_input: str, ui: AgentUI) -> str:
     `messages` is updated in place, so passing the same list again continues the
     conversation (this is how the CLI's chat mode remembers earlier turns).
     """
+    # Summarising may shorten the list, so it happens before the checkpoint below.
+    compaction.compact(messages, notify=ui.status)
+    checkpoint = len(messages)
     messages.append({"role": "user", "content": user_input})
-    while True:
-        # Stream the reply: text and reasoning reach the UI chunk by chunk.
-        message = call_llm(messages, TOOLS, on_text=ui.text, on_reasoning=ui.reasoning)
-        ui.message_done()
-        # The assistant message must be in the history before its tool results.
-        messages.append(message.model_dump(exclude_unset=True))
+    try:
+        while True:
+            # Inside a turn only clear old tool output: it keeps the list length, so rollback stays valid.
+            if compaction.over_budget(messages) and compaction.clear_old_tool_results(messages):
+                ui.status("Context compacted: cleared old tool results.")
+            # Stream the reply. reminder() is appended per request and never saved (see context.py).
+            message = call_llm(messages + [reminder()], TOOLS, on_text=ui.text, on_reasoning=ui.reasoning)
+            ui.message_done()
+            # The assistant message must be in the history before its tool results.
+            messages.append(message.model_dump(exclude_unset=True))
 
-        if not message.tool_calls:  # no tools requested -> this is the final answer
-            return message.content or ""
+            if not message.tool_calls:  # no tools requested -> this is the final answer
+                return message.content or ""
 
-        for call in message.tool_calls:
-            ui.tool_call(call.function.name, call.function.arguments)
-            result = run_tool(call, approve=ui.approve)
-            ui.tool_result(call.function.name, result)
-            # Each result is linked to its request by tool_call_id.
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            for call in message.tool_calls:
+                ui.tool_call(call.function.name, call.function.arguments)
+                result = run_tool(call, ui)
+                ui.tool_result(call.function.name, result)
+                # Each result is linked to its request by tool_call_id.
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+    except BaseException:
+        # Interrupted or failed halfway: drop the partial turn, since a tool call
+        # without its result would make the next request fail.
+        del messages[checkpoint:]
+        raise
